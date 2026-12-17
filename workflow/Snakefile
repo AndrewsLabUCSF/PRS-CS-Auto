@@ -48,10 +48,19 @@ LD_BUILD   = config["PRScs-auto"].get("ld_build", "GRCh37") # Default to GRCh37 
 REF_LD = config["PRScs-auto"]["ref_ld"]
 #print("Loaded reference LD:", REF_LD)
 APPEND_COORDS = config["PRScs-auto"].get("append_coords_from_sumstats", False)
-# APOE region configuration
-APOE_CHR   = config["apoe"]["chrom"]
-APOE_START = config["apoe"]["start"]
-APOE_END   = config["apoe"]["end"]
+APOE_CFG = config.get("apoe", {})
+APOE_BUILD = APOE_CFG.get("genome_build", LD_BUILD)
+if APOE_BUILD != LD_BUILD:
+    raise ValueError(
+        f"APOE interval build ({APOE_BUILD}) must match PRS weight build ({LD_BUILD})"
+    )
+for key in ("chrom", "start", "end"):
+    if key not in APOE_CFG:
+        raise ValueError(f"Missing required config value: apoe.{key}")
+if int(APOE_CFG["start"]) > int(APOE_CFG["end"]):
+    raise ValueError("apoe.start must be less than or equal to apoe.end")
+
+APOE_STATUSES = ["withAPOE", "noAPOE"]
 
 shell.executable('/bin/bash')
 #localrules: rule munge_variant
@@ -61,16 +70,18 @@ shell.executable('/bin/bash')
 rule all:
     input:
         expand(
-            "results/{cohort}/{dataset}/{cohort}_phi{phi}_chrAll_noAPOE_pgsc_calc.txt",
+            "results/{cohort}/{dataset}/{cohort}_phi{phi}_chrAll_{apoe_status}_pgsc_calc.txt",
             dataset=DATASETS,
             cohort=COHORTS,
-            phi=PHIS
+            phi=PHIS,
+            apoe_status=APOE_STATUSES
         ),
         expand(
-            "results/{cohort}/{dataset}/{cohort}_phi{phi}_chrAll_noAPOE_scores.txt",
+            "results/{cohort}/{dataset}/{cohort}_phi{phi}_chrAll_{apoe_status}_scores.txt",
             dataset=DATASETS,
             cohort=COHORTS,
-            phi=PHIS
+            phi=PHIS,
+            apoe_status=APOE_STATUSES
         ),
         expand(
             "results/{cohort}/{dataset}/{cohort}_phi{phi}_chrAll.txt",
@@ -182,7 +193,9 @@ rule plink_filter:
         fam = rules.run_plink.output.fam,
         hm3 = "resources/w_hm3.snplist"
     output:
-        multiext("resources/hm3/{cohort}_hm3", ".bed", ".bim", ".fam")
+        bed = "resources/hm3/{cohort}_hm3.bed",
+        bim = "resources/hm3/{cohort}_hm3.bim",
+        fam = "resources/hm3/{cohort}_hm3.fam"
     conda:
         "envs/plink.yaml"
     threads: 2
@@ -264,38 +277,32 @@ rule concat_chrom_files:
 #add a check based on the build mentioned in the summary stats and also if else. 
 #rerun the config files for aadrita and all the
 ################################################################################
-rule rm_apoe:
-    """
-    If an `apoe:` section exists in config, removes that region;
-    otherwise passes the file through unmodified.
-    """
+rule make_apoe_weight_variants:
     input:
-        rules.concat_chrom_files.output
+        weights = rules.concat_chrom_files.output,
+        genotype_bim = rules.plink_filter.output.bim
     output:
-        "results/{cohort}/{dataset}/{cohort}_phi{phi}_chrAll_noAPOE.txt"
+        with_apoe = "results/{cohort}/{dataset}/{cohort}_phi{phi}_chrAll_withAPOE.txt",
+        no_apoe = "results/{cohort}/{dataset}/{cohort}_phi{phi}_chrAll_noAPOE.txt"
     params:
-        # Will be None if absent
-        apoe_cfg = config.get("apoe", None)
+        chrom = APOE_CFG["chrom"],
+        start = APOE_CFG["start"],
+        end = APOE_CFG["end"]
     threads: 1
     resources:
-        mem_mb=8000,  # 8GB RAM
-        time_min=300  # 5 hours
-    run:
-        inp = input[0]
-        out = output[0]
-        if params.apoe_cfg:
-            chr   = params.apoe_cfg["chrom"]
-            start = params.apoe_cfg["start"]
-            end   = params.apoe_cfg["end"]
-            shell(
-                r"""
-                awk '$1 != {chr} || \
-                    ($1 == {chr} && ($3 < {start} || $3 > {end}))' {inp} > {out}
-                """.format(chr=chr, start=start, end=end, inp=inp, out=out)
-            )
-        else:
-            shell("cp {inp} {out}".format(inp=inp, out=out))
-
+        mem_mb=8000,
+        time_min=300
+    shell:
+        """
+        python3 workflow/scripts/apoe_workflow.py split \
+          --input {input.weights:q} \
+          --genotype-bim {input.genotype_bim:q} \
+          --with-apoe {output.with_apoe:q} \
+          --no-apoe {output.no_apoe:q} \
+          --chrom {params.chrom} \
+          --start {params.start} \
+          --end {params.end}
+        """
 ################################################################################
 # RULE 8: SCORE WITH PLINK
 ################################################################################
@@ -305,9 +312,9 @@ rule plink_score:
     """
     input:
         bfiles  = rules.plink_filter.output,
-        weights = rules.rm_apoe.output
+        weights = "results/{cohort}/{dataset}/{cohort}_phi{phi}_chrAll_{apoe_status}.txt"
     output:
-        "results/{cohort}/{dataset}/{cohort}_phi{phi}_chrAll_noAPOE_scores.txt"
+        "results/{cohort}/{dataset}/{cohort}_phi{phi}_chrAll_{apoe_status}_scores.txt"
     params:
         bfile = lambda wc: f"resources/hm3/{wc.cohort}_hm3"
     conda:
@@ -320,9 +327,9 @@ rule plink_score:
         """
         plink --bfile {params.bfile} \
               --score {input.weights} 2 4 6 sum \
-              --out results/{wildcards.cohort}/{wildcards.dataset}/{wildcards.cohort}_{wildcards.phi}_chrAll_noAPOE_scores
+              --out results/{wildcards.cohort}/{wildcards.dataset}/{wildcards.cohort}_phi{wildcards.phi}_chrAll_{wildcards.apoe_status}_scores
 
-        mv results/{wildcards.cohort}/{wildcards.dataset}/{wildcards.cohort}_{wildcards.phi}_chrAll_noAPOE_scores.profile {output}
+        mv results/{wildcards.cohort}/{wildcards.dataset}/{wildcards.cohort}_phi{wildcards.phi}_chrAll_{wildcards.apoe_status}_scores.profile {output}
         """
 
 
@@ -331,30 +338,27 @@ rule plink_score:
 ################################################################################
 rule make_pgsc_calc_format:
     """
-    Convert the final PRS-CS Auto output (after APOE removal) into a pgsc_calc-compatible file.
+    Convert either APOE-inclusive or APOE-excluded weights into pgsc_calc format.
     """
     input:
-        "results/{cohort}/{dataset}/{cohort}_phi{phi}_chrAll_noAPOE.txt"
+        "results/{cohort}/{dataset}/{cohort}_phi{phi}_chrAll_{apoe_status}.txt"
     output:
-        "results/{cohort}/{dataset}/{cohort}_phi{phi}_chrAll_noAPOE_pgsc_calc.txt"
+        "results/{cohort}/{dataset}/{cohort}_phi{phi}_chrAll_{apoe_status}_pgsc_calc.txt"
     params:
-        #genome_build = lambda wc: config["summary_statistics"][wc.dataset]["genome_build"]
-        genome_build = LD_BUILD  # Use LD reference build for header
+        genome_build = LD_BUILD
     threads: 1
     resources:
         mem_mb=8000,  # 8GB RAM
         time_min=300  # 5 hours
     shell:
-        r"""
-        awk -v build={params.genome_build} 'BEGIN {{
-          print "#pgs_name={wildcards.cohort}_phi{wildcards.phi}_pst_eff_a1_b0.5_phiauto"
-          print "#trait_reported={wildcards.dataset}"
-          print "#genome_build=" build
-          print "#pgs_id=custom"
-          print "chr_name\tchr_position\teffect_allele\tother_allele\teffect_weight"
-        }}
-        {{
-          print $1"\t"$3"\t"$4"\t"$5"\t"$6
-        }}' {input} > {output}
+        """
+        python3 workflow/scripts/apoe_workflow.py format-pgsc \
+          --input {input:q} \
+          --output {output:q} \
+          --cohort {wildcards.cohort:q} \
+          --dataset {wildcards.dataset:q} \
+          --phi {wildcards.phi:q} \
+          --apoe-status {wildcards.apoe_status:q} \
+          --genome-build {params.genome_build:q}
         """
 
